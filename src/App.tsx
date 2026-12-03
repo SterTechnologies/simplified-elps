@@ -1,4 +1,7 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { useAuth } from './context/AuthContext';
+import { supabase } from './lib/supabase';
+import { notifyLeaveSubmitted, notifyLeaveDecided } from './lib/notify';
 import {
   Building2,
   Calendar as CalendarIcon,
@@ -961,25 +964,112 @@ class PlannerErrorBoundary extends React.Component<{ children?: React.ReactNode 
 // ============================================================================
 
 function AnnualLeavePlannerApp() {
-  const [db, setDb] = useState(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        return sanitizeDatabase(JSON.parse(saved));
-      }
-    } catch (err) {
-      console.error('Failed to read local DB:', err);
-    }
-    return INITIAL_SEED_DB;
-  });
+  const { user, employee } = useAuth();
+  const [db, setDb] = useState<any>(INITIAL_SEED_DB);
+  const [hydrated, setHydrated] = useState(false);
+  // Tracks the last snapshot JSON we saved (or loaded) so we only persist real
+  // changes and never echo back the just-hydrated state. Tied to data origin,
+  // not to effect-run counts (robust under StrictMode double-invoke).
+  const lastSavedJson = useRef<string | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
 
+  // Hydrate operational state from Supabase (workspace_state snapshot).
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
-    } catch (err) {
-      console.error('Failed to persist local DB:', err);
+    let cancelled = false;
+    async function hydrate() {
+      const { data, error: loadError } = await supabase
+        .from('workspace_state')
+        .select('data')
+        .eq('id', 1)
+        .maybeSingle();
+      if (cancelled) return;
+      if (loadError) {
+        console.error('Failed to load workspace:', loadError);
+      }
+      if (data?.data) {
+        const loaded = sanitizeDatabase(data.data);
+        lastSavedJson.current = JSON.stringify(loaded);
+        setDb(loaded);
+      } else if (user) {
+        // First run: seed from defaults and promote the signing-in user to ADMIN.
+        const seeded = sanitizeDatabase(INITIAL_SEED_DB);
+        const me = employee || {
+          id: user.id,
+          staffId: `STF-${user.id.slice(0, 6)}`,
+          name: (user.user_metadata?.full_name as string) || user.email?.split('@')[0] || 'Admin',
+          email: user.email || '',
+          role: 'ADMIN',
+          title: 'Workspace Admin',
+          deptId: seeded.departments[0]?.id || '',
+          unitId: '',
+          teamId: '',
+          avatarColor: 'bg-indigo-600',
+          entitlements: { FY2026: 20, FY2027: 20 },
+        };
+        seeded.employees = [me, ...seeded.employees.filter((e) => e.id !== me.id)];
+        const { error: seedError } = await supabase.from('workspace_state').upsert({ id: 1, data: seeded });
+        if (cancelled) return;
+        if (seedError) {
+          console.error('Failed to seed workspace:', seedError);
+          setInitError(seedError.message || 'Could not save initial workspace. Check RLS policies.');
+        } else {
+          lastSavedJson.current = JSON.stringify(seeded);
+        }
+        setDb(seeded);
+      }
+      if (!cancelled) setHydrated(true);
     }
-  }, [db]);
+    hydrate();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id]);
+
+  // Keep currentUserId aligned with the authenticated employee.
+  useEffect(() => {
+    if (employee?.id) setCurrentUserId(employee.id);
+  }, [employee?.id]);
+
+  // Ensure the authenticated employee exists in the workspace snapshot.
+  useEffect(() => {
+    if (!hydrated || !employee?.id) return;
+    setDb((prev) => {
+      if (prev.employees.some((e) => e.id === employee.id)) return prev;
+      const newEmp = {
+        id: employee.id,
+        staffId: employee.staff_id,
+        name: employee.name,
+        email: employee.email,
+        role: employee.role,
+        title: employee.title || '',
+        deptId: employee.dept_id || prev.departments[0]?.id || '',
+        unitId: employee.unit_id || '',
+        teamId: employee.team_id || '',
+        avatarColor: employee.avatar_color || 'bg-indigo-600',
+        entitlements: employee.entitlements || { FY2026: 20, FY2027: 20 },
+      };
+      return { ...prev, employees: [...prev.employees, newEmp] };
+    });
+  }, [hydrated, employee]);
+
+  // Persist operational state back to Supabase (debounced, change-gated).
+  useEffect(() => {
+    if (!hydrated) return;
+    const serialized = JSON.stringify(db);
+    if (serialized === lastSavedJson.current) return;
+    const handle = setTimeout(async () => {
+      lastSavedJson.current = serialized;
+      const { error } = await supabase
+        .from('workspace_state')
+        .upsert({ id: 1, data: db, updated_at: new Date().toISOString() });
+      if (error) {
+        lastSavedJson.current = null; // allow retry on next change
+        console.error('Failed to persist workspace:', error);
+      }
+    }, 800);
+    return () => clearTimeout(handle);
+  }, [db, hydrated]);
 
   // Active Authenticated Session State
   const [currentUserId, setCurrentUserId] = useState('emp-1'); // Default: Seyi Adewale (Dev Admin)
@@ -1063,6 +1153,14 @@ function AnnualLeavePlannerApp() {
       setToast((prev) => (prev?.title === title ? null : prev));
     }, 5500);
   }, []);
+
+  // Surface any workspace-init (seed) failure once the toast dispatcher exists.
+  useEffect(() => {
+    if (initError) {
+      triggerToast('ERROR', 'Workspace Init Failed', initError);
+      setInitError(null);
+    }
+  }, [initError, triggerToast]);
 
   // ============================================================================
   // SIMULATED FULL-STACK REST API CLIENT (`apiClient`)
@@ -1618,6 +1716,17 @@ function AnnualLeavePlannerApp() {
         setShowBookModal(false);
         setBookReason('');
 
+        // Email notifications (fire-and-forget; in-app notifications already created above).
+        approverIds.forEach((appId) => {
+          const approver = db.employees.find((e) => e.id === appId);
+          if (approver?.email) {
+            void notifyLeaveSubmitted(approver.email, currentUser.name, selectedFY, bookStart, bookEnd, newLeave.days);
+          }
+        });
+        if (currentUser.email) {
+          void notifyLeaveSubmitted(currentUser.email, currentUser.name, selectedFY, bookStart, bookEnd, newLeave.days);
+        }
+
         if (hasConflict) {
           triggerToast(
             'WARNING',
@@ -1725,6 +1834,9 @@ function AnnualLeavePlannerApp() {
           isOverride ? 'Conflict Overridden & Approved' : 'Leave Approved',
           `${emp?.name}'s leave is now active on the calendar.`
         );
+        if (emp?.email) {
+          void notifyLeaveDecided(emp.email, emp.name, 'APPROVED', leave.startDate, leave.endDate);
+        }
         return { status: 200, summary: `Approved ${leave.id} (override=${isOverride})` };
       },
     });
@@ -1786,6 +1898,9 @@ function AnnualLeavePlannerApp() {
         }));
 
         triggerToast('INFO', 'Leave Declined', `Rejection reason recorded & sent to ${emp?.name}.`);
+        if (emp?.email) {
+          void notifyLeaveDecided(emp.email, emp.name, 'DECLINED', declineTargetLeave.startDate, declineTargetLeave.endDate, trimmedReason);
+        }
         setDeclineTargetLeave(null);
         setDeclineReason('');
         return { status: 200, summary: `Declined ${declineTargetLeave.id}` };
@@ -2000,10 +2115,27 @@ function AnnualLeavePlannerApp() {
   };
 
   const handleResetDemoDatabase = () => {
-    localStorage.removeItem(STORAGE_KEY);
-    setDb(INITIAL_SEED_DB);
-    setOrgInput(INITIAL_SEED_DB.orgName);
-    setCurrentUserId('emp-1');
+    const seeded = sanitizeDatabase(INITIAL_SEED_DB);
+    if (user) {
+      const me = employee || {
+        id: user.id,
+        staffId: `STF-${user.id.slice(0, 6)}`,
+        name: (user.user_metadata?.full_name as string) || user.email?.split('@')[0] || 'Admin',
+        email: user.email || '',
+        role: 'ADMIN',
+        title: 'Workspace Admin',
+        deptId: seeded.departments[0]?.id || '',
+        unitId: '',
+        teamId: '',
+        avatarColor: 'bg-indigo-600',
+        entitlements: { FY2026: 20, FY2027: 20 },
+      };
+      seeded.employees = [me, ...seeded.employees.filter((e) => e.id !== me.id)];
+    }
+    setDb(seeded);
+    setOrgInput(seeded.orgName);
+    setCurrentUserId(user?.id || seeded.employees[0].id);
+    void supabase.from('workspace_state').upsert({ id: 1, data: seeded, updated_at: new Date().toISOString() });
     triggerToast('INFO', 'Database Reset', 'Restored default Organization, Roles, and Leave records.');
   };
 
@@ -4660,6 +4792,22 @@ function DevAdminConsole({ db, setDb, selectedFY, currentUser, apiClient, trigge
     });
   };
 
+  // Email a password-reset link to a provisioned employee (admin action).
+  const handleSendPasswordReset = async (emp) => {
+    if (!emp?.email) {
+      triggerToast('ERROR', 'Reset Failed', 'This employee has no email on file.');
+      return;
+    }
+    const { error } = await supabase.auth.resetPasswordForEmail(emp.email, {
+      redirectTo: `${window.location.origin}/reset-password`,
+    });
+    if (error) {
+      triggerToast('ERROR', 'Reset Failed', error.message);
+      return;
+    }
+    triggerToast('SUCCESS', 'Reset Email Sent', `Password reset link emailed to ${emp.name} (${emp.email}).`);
+  };
+
   // Designate Dept Head, Unit Head, or Team Lead
   const handleAssignLeadership = (level, entityId, leaderEmpId) => {
     const leader = db.employees.find((e) => e.id === leaderEmpId);
@@ -5580,6 +5728,7 @@ function DevAdminConsole({ db, setDb, selectedFY, currentUser, apiClient, trigge
                 <th className="px-4 py-3 font-bold">Unit</th>
                 <th className="px-4 py-3 font-bold">Team</th>
                 <th className="px-4 py-3 font-bold text-right">Entitled Days</th>
+                <th className="px-4 py-3 font-bold text-right">Password</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
@@ -5657,6 +5806,15 @@ function DevAdminConsole({ db, setDb, selectedFY, currentUser, apiClient, trigge
                         onChange={(e) => handleUpdateEntitlement(emp.id, e.target.value)}
                         className="w-20 text-right font-bold rounded-lg border border-slate-300 px-2.5 py-1 text-slate-900"
                       />
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        onClick={() => handleSendPasswordReset(emp)}
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200"
+                        title="Email this user a password reset link"
+                      >
+                        Send Reset
+                      </button>
                     </td>
                   </tr>
                 );
